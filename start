@@ -1,0 +1,264 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+device_index=0
+device_path="/dev/rfcomm${device_index}"
+printer_address="D9:A3:A7:17:16:59"
+channel=1
+acl_user="yvesd"
+server_host="0.0.0.0"
+server_port=7000
+
+state_dir="${XDG_RUNTIME_DIR:-/tmp}/printerthingy-rfcomm"
+rfcomm_pid_file="$state_dir/rfcomm${device_index}.pid"
+acl_stamp="$state_dir/rfcomm${device_index}.acl.done"
+rfcomm_log_file="$state_dir/rfcomm${device_index}.log"
+uvicorn_pid_file="$state_dir/uvicorn.pid"
+uvicorn_log_file="$state_dir/uvicorn.log"
+
+mkdir -p "$state_dir"
+
+rfcomm_bin="${RFCOMM_BIN:-$(command -v rfcomm || true)}"
+setfacl_bin="${SETFACL_BIN:-$(command -v setfacl || true)}"
+uvicorn_bin="${UVICORN_BIN:-$(command -v uvicorn || true)}"
+
+usage() {
+  cat <<EOF
+Usage: ./start [--connect|--disconnect|--reconnect|--status]
+
+No flag toggles: starts when stopped, disconnects when running.
+EOF
+}
+
+read_pid() {
+  local file="$1"
+  if [ -r "$file" ]; then
+    cat "$file" 2>/dev/null || true
+  fi
+}
+
+is_running() {
+  local pid="${1:-}"
+  [ -n "$pid" ] && ps -p "$pid" >/dev/null 2>&1
+}
+
+require_sudo() {
+  sudo -n true 2>/dev/null || sudo -v
+}
+
+require_rfcomm() {
+  if [ -z "$rfcomm_bin" ]; then
+    echo "rfcomm was not found. Enter the nix dev shell or install bluez." >&2
+    exit 127
+  fi
+}
+
+require_setfacl() {
+  if [ -z "$setfacl_bin" ]; then
+    echo "setfacl was not found. Enter the nix dev shell or install acl." >&2
+    exit 127
+  fi
+}
+
+require_uvicorn() {
+  if [ -z "$uvicorn_bin" ]; then
+    echo "uvicorn was not found. Enter the nix dev shell." >&2
+    exit 127
+  fi
+}
+
+refresh_state() {
+  rfcomm_pid="$(read_pid "$rfcomm_pid_file")"
+  uvicorn_pid="$(read_pid "$uvicorn_pid_file")"
+
+  if [ -n "$rfcomm_pid" ] && ! is_running "$rfcomm_pid"; then
+    rm -f "$rfcomm_pid_file" "$acl_stamp" 2>/dev/null || true
+    rfcomm_pid=""
+  fi
+
+  if [ -n "$uvicorn_pid" ] && ! is_running "$uvicorn_pid"; then
+    rm -f "$uvicorn_pid_file" 2>/dev/null || true
+    uvicorn_pid=""
+  fi
+}
+
+wait_for_stop() {
+  local pid="$1"
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if ! is_running "$pid"; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  return 1
+}
+
+is_active() {
+  [ -n "$rfcomm_pid" ] || [ -n "$uvicorn_pid" ] || [ -e "$device_path" ]
+}
+
+connect_rfcomm() {
+  require_rfcomm
+  refresh_state
+  if [ -n "$rfcomm_pid" ]; then
+    echo "rfcomm is already running for $device_path with pid $rfcomm_pid."
+    return
+  fi
+
+  if [ -e "$device_path" ]; then
+    echo "$device_path already exists; not starting another rfcomm process."
+    return
+  fi
+
+  require_sudo
+  echo "Starting: sudo rfcomm connect $device_index $printer_address $channel"
+  (sudo "$rfcomm_bin" connect "$device_index" "$printer_address" "$channel" >"$rfcomm_log_file" 2>&1) &
+  rfcomm_pid="$!"
+  echo "$rfcomm_pid" > "$rfcomm_pid_file"
+  rm -f "$acl_stamp" 2>/dev/null || true
+  echo "rfcomm is running in the background with pid $rfcomm_pid."
+}
+
+apply_acl_once() {
+  require_setfacl
+  if [ -e "$acl_stamp" ]; then
+    echo "ACL has already been applied for $device_path."
+    return
+  fi
+
+  require_sudo
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if [ -e "$device_path" ]; then
+      sudo "$setfacl_bin" -m "u:${acl_user}:rw" "$device_path"
+      touch "$acl_stamp"
+      echo "Applied ACL: sudo setfacl -m u:${acl_user}:rw $device_path"
+      return
+    fi
+    sleep 0.5
+  done
+
+  echo "$device_path did not appear; ACL was not applied. See $rfcomm_log_file" >&2
+  exit 1
+}
+
+start_uvicorn() {
+  require_uvicorn
+  refresh_state
+  if [ -n "$uvicorn_pid" ]; then
+    echo "uvicorn is already running with pid $uvicorn_pid."
+    return
+  fi
+
+  echo "Starting: uvicorn main:app --host $server_host --port $server_port"
+  (
+    export T02_RFCOMM_DEVICE="$device_path"
+    export T02_USE_RFCOMM_IF_AVAILABLE=1
+    exec "$uvicorn_bin" main:app --host "$server_host" --port "$server_port"
+  ) >"$uvicorn_log_file" 2>&1 &
+  uvicorn_pid="$!"
+  echo "$uvicorn_pid" > "$uvicorn_pid_file"
+  echo "uvicorn is running in the background with pid $uvicorn_pid."
+}
+
+connect_all() {
+  connect_rfcomm
+  apply_acl_once
+  start_uvicorn
+}
+
+disconnect_all() {
+  refresh_state
+
+  if [ -n "$uvicorn_pid" ]; then
+    echo "Stopping uvicorn pid $uvicorn_pid."
+    kill "$uvicorn_pid" 2>/dev/null || true
+    if ! wait_for_stop "$uvicorn_pid"; then
+      echo "uvicorn pid $uvicorn_pid is still running." >&2
+    fi
+    rm -f "$uvicorn_pid_file" 2>/dev/null || true
+  fi
+
+  if [ -n "$rfcomm_pid" ] || [ -e "$device_path" ]; then
+    require_rfcomm
+    require_sudo
+    echo "Disconnecting $device_path."
+    sudo "$rfcomm_bin" release "$device_index" >/dev/null 2>&1 || true
+    if [ -n "$rfcomm_pid" ] && is_running "$rfcomm_pid"; then
+      sudo kill "$rfcomm_pid" 2>/dev/null || kill "$rfcomm_pid" 2>/dev/null || true
+      if ! wait_for_stop "$rfcomm_pid"; then
+        echo "rfcomm pid $rfcomm_pid is still running." >&2
+      fi
+    fi
+    rm -f "$rfcomm_pid_file" "$acl_stamp" 2>/dev/null || true
+  fi
+}
+
+status_all() {
+  refresh_state
+  if [ -n "$rfcomm_pid" ]; then
+    echo "rfcomm: running pid $rfcomm_pid"
+  elif [ -e "$device_path" ]; then
+    echo "rfcomm: $device_path exists without a tracked pid"
+  else
+    echo "rfcomm: stopped"
+  fi
+
+  if [ -n "$uvicorn_pid" ]; then
+    echo "uvicorn: running pid $uvicorn_pid"
+  else
+    echo "uvicorn: stopped"
+  fi
+
+  echo "rfcomm log: $rfcomm_log_file"
+  echo "uvicorn log: $uvicorn_log_file"
+}
+
+mode="toggle"
+case "${1:-}" in
+  "")
+    ;;
+  --connect | connect | start)
+    mode="connect"
+    ;;
+  --disconnect | disconnect | stop)
+    mode="disconnect"
+    ;;
+  --reconnect | reconnect | restart)
+    mode="reconnect"
+    ;;
+  --status | status)
+    mode="status"
+    ;;
+  -h | --help | help)
+    usage
+    exit 0
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac
+
+refresh_state
+case "$mode" in
+  toggle)
+    if is_active; then
+      disconnect_all
+    else
+      connect_all
+    fi
+    ;;
+  connect)
+    connect_all
+    ;;
+  disconnect)
+    disconnect_all
+    ;;
+  reconnect)
+    disconnect_all
+    connect_all
+    ;;
+  status)
+    status_all
+    ;;
+esac
